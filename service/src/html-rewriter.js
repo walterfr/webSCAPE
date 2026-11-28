@@ -48,6 +48,27 @@ function makeProxyUrl(targetUrl, proxyBase, type) {
   return originMap.getProxyBaseForUrl(targetUrl, proxyBase) + '/proxy?url=' + encodeURIComponent(targetUrl) + suffix;
 }
 
+function rewriteSrcset(srcset, targetUrl, proxyBase) {
+  if (!srcset || typeof srcset !== 'string') return srcset;
+  var parts = srcset.split(',');
+  var rewritten = [];
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim();
+    if (!part) continue;
+    var segs = part.split(/\s+/);
+    var urlPart = segs[0];
+    var descriptor = segs.slice(1).join(' ');
+    var resolved = resolveUrl(urlPart, targetUrl);
+    if (resolved) {
+      var proxied = makeProxyUrl(resolved, proxyBase, 'raw');
+      rewritten.push(descriptor ? proxied + ' ' + descriptor : proxied);
+    } else {
+      rewritten.push(part);
+    }
+  }
+  return rewritten.join(', ');
+}
+
 function rewriteHTML(html, targetUrl, proxyBase) {
   if (!html || typeof html !== 'string') return html;
 
@@ -117,22 +138,39 @@ function rewriteHTML(html, targetUrl, proxyBase) {
     return '<style' + attrs + '>' + fixedCss + '</style>';
   });
 
-  // 6. Reescreve <img src>, <source src>, <video src>, <iframe src>, <form action>
+  // 6. Reescreve <img src/srcset>, <source src/srcset>, <video src>, <iframe src>, <form action>
   out = out.replace(/<(img|source|video|audio|iframe|form)\b([^>]*)>/gi, function (full, tag, attrs) {
     var t = tag.toLowerCase();
+    var updatedAttrs = attrs;
     var attrName = t === 'form' ? 'action' : 'src';
     var rx = new RegExp('\\b' + attrName + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
     var m = attrs.match(rx);
-    if (!m) return full;
-    var rawUrl = m[1] || m[2] || m[3] || '';
-    var resolved = resolveUrl(rawUrl, targetUrl);
-    if (!resolved) return full;
-    if (adblock.shouldBlock(resolved)) {
-      return t === 'iframe' ? '<!-- blocked ad iframe -->' : full;
+    if (m) {
+      var rawUrl = m[1] || m[2] || m[3] || '';
+      var resolved = resolveUrl(rawUrl, targetUrl);
+      if (resolved) {
+        if (adblock.shouldBlock(resolved)) {
+          return t === 'iframe' ? '<!-- blocked ad iframe -->' : full;
+        }
+        var typeHint = (t === 'iframe' || t === 'form') ? 'doc' : 'raw';
+        var proxied = makeProxyUrl(resolved, proxyBase, typeHint);
+        updatedAttrs = updatedAttrs.replace(rx, attrName + '="' + proxied + '"');
+      }
     }
-    var typeHint = (t === 'iframe' || t === 'form') ? 'doc' : 'raw';
-    var proxied = makeProxyUrl(resolved, proxyBase, typeHint);
-    var updatedAttrs = attrs.replace(rx, attrName + '="' + proxied + '"');
+
+    // Reescreve srcset="..." em <img> e <source> (essencial para Wikipedia e imagens responsivas)
+    if (t === 'img' || t === 'source') {
+      var rxSrcset = /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
+      var mSrcset = updatedAttrs.match(rxSrcset);
+      if (mSrcset) {
+        var rawSrcset = mSrcset[1] || mSrcset[2] || mSrcset[3] || '';
+        var fixedSrcset = rewriteSrcset(rawSrcset, targetUrl, proxyBase);
+        updatedAttrs = updatedAttrs.replace(rxSrcset, 'srcset="' + fixedSrcset + '"');
+      }
+      // Converte loading="lazy" para eager para o Chromium 68 não ignorar imagens em lazy load
+      updatedAttrs = updatedAttrs.replace(/\s+loading\s*=\s*(?:"lazy"|'lazy'|lazy)/gi, ' loading="eager"');
+    }
+
     return '<' + tag + updatedAttrs + '>';
   });
 

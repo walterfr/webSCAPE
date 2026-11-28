@@ -238,8 +238,16 @@ function fetchUpstream(targetUrl, req, redirectsLeft, proxyBase, callback) {
   var isHttps = parsed.protocol === 'https:';
   var transport = isHttps ? https : http;
 
+  var effectiveUA = USER_AGENTS[currentUAMode] || USER_AGENTS.desktop;
+  // Otimização para YouTube: m.youtube.com deve sempre usar User-Agent Mobile para não travar a RAM da TV
+  if (/^(?:m\.)?youtube\.com$/i.test(parsed.hostname) || /youtu\.be$/i.test(parsed.hostname)) {
+    if (parsed.hostname === 'm.youtube.com' || currentUAMode === 'mobile') {
+      effectiveUA = USER_AGENTS.mobile;
+    }
+  }
+
   var headers = {
-    'User-Agent': USER_AGENTS[currentUAMode] || USER_AGENTS.desktop,
+    'User-Agent': effectiveUA,
     'Accept': req.headers['accept'] || 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
     'Accept-Language': req.headers['accept-language'] || 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
     // Node 8.12 no webOS 5.6.2 suporta gzip/deflate (Brotli só entrou no Node 11.7)

@@ -375,4 +375,156 @@
       };
     }
   }
+
+  // 15. Element.prototype.append & prepend (reforço para Chrome 68)
+  if (typeof Element !== 'undefined') {
+    if (!Element.prototype.append) {
+      Element.prototype.append = function () {
+        for (var i = 0; i < arguments.length; i++) {
+          var arg = arguments[i];
+          this.appendChild(typeof arg === 'string' ? document.createTextNode(arg) : arg);
+        }
+      };
+    }
+    if (!Element.prototype.prepend) {
+      Element.prototype.prepend = function () {
+        for (var i = arguments.length - 1; i >= 0; i--) {
+          var arg = arguments[i];
+          this.insertBefore(typeof arg === 'string' ? document.createTextNode(arg) : arg, this.firstChild);
+        }
+      };
+    }
+  }
+
+  // 16. Constructable StyleSheets & adoptedStyleSheets (Chrome 73 - essencial para YouTube Polymer/Lit)
+  (function () {
+    var hasConstructable = false;
+    try {
+      if (typeof CSSStyleSheet !== 'undefined') {
+        new CSSStyleSheet();
+        hasConstructable = true;
+      }
+    } catch (_) {}
+
+    if (!hasConstructable && typeof globalThis !== 'undefined') {
+      var sheetCounter = 0;
+      function StylePolyfill() {
+        this.cssText = '';
+        this.id = 'webos-adopted-sheet-' + (++sheetCounter);
+      }
+      StylePolyfill.prototype.replaceSync = function (text) {
+        this.cssText = String(text);
+        this._syncDOM();
+      };
+      StylePolyfill.prototype.replace = function (text) {
+        var self = this;
+        return Promise.resolve().then(function () {
+          self.replaceSync(text);
+          return self;
+        });
+      };
+      StylePolyfill.prototype._syncDOM = function () {
+        if (typeof document !== 'undefined') {
+          var nodes = document.querySelectorAll('style[' + this.id + ']');
+          for (var i = 0; i < nodes.length; i++) {
+            nodes[i].textContent = this.cssText;
+          }
+        }
+      };
+
+      globalThis.CSSStyleSheet = StylePolyfill;
+
+      function installAdopted(target) {
+        if (!target) return;
+        var sheetsStore = new WeakMap();
+        Object.defineProperty(target, 'adoptedStyleSheets', {
+          get: function () {
+            return sheetsStore.get(this) || [];
+          },
+          set: function (list) {
+            var arr = Array.isArray(list) ? list : Array.from(list || []);
+            sheetsStore.set(this, arr);
+            var root = this;
+            arr.forEach(function (sheet) {
+              if (sheet && sheet.id) {
+                var exist = root.querySelector ? root.querySelector('style[' + sheet.id + ']') : null;
+                if (!exist && typeof document !== 'undefined') {
+                  var styleEl = document.createElement('style');
+                  styleEl.setAttribute(sheet.id, '');
+                  styleEl.textContent = sheet.cssText || '';
+                  if (root === document) {
+                    (document.head || document.documentElement).appendChild(styleEl);
+                  } else if (root.appendChild) {
+                    root.appendChild(styleEl);
+                  }
+                }
+              }
+            });
+          },
+          configurable: true,
+          enumerable: true
+        });
+      }
+
+      if (typeof Document !== 'undefined') installAdopted(Document.prototype);
+      if (typeof ShadowRoot !== 'undefined') installAdopted(ShadowRoot.prototype);
+    }
+  })();
+
+  // 17. customElements.upgrade (Chrome 76 - YouTube)
+  if (typeof customElements !== 'undefined' && !customElements.upgrade) {
+    customElements.upgrade = function () {};
+  }
+
+  // 18. ResizeObserver fallback (Chrome 68 / Wikipedia / YouTube)
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    globalThis.ResizeObserver = function ResizeObserver(callback) {
+      this.callback = callback;
+      this.elements = [];
+      var self = this;
+      this._listener = function () {
+        if (!self.elements.length) return;
+        var entries = self.elements.map(function (el) {
+          var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0 };
+          return {
+            target: el,
+            contentRect: r,
+            borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }],
+            contentBoxSize: [{ inlineSize: r.width, blockSize: r.height }]
+          };
+        });
+        self.callback(entries, self);
+      };
+      if (typeof window !== 'undefined') window.addEventListener('resize', this._listener);
+    };
+    globalThis.ResizeObserver.prototype.observe = function (el) {
+      if (this.elements.indexOf(el) === -1) this.elements.push(el);
+    };
+    globalThis.ResizeObserver.prototype.unobserve = function (el) {
+      var i = this.elements.indexOf(el);
+      if (i !== -1) this.elements.splice(i, 1);
+    };
+    globalThis.ResizeObserver.prototype.disconnect = function () {
+      this.elements = [];
+      if (typeof window !== 'undefined') window.removeEventListener('resize', this._listener);
+    };
+  }
+
+  // 19. ServiceWorker Mock Graceful Fallback (evita falhas de registro e erros não tratados em SPAs)
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
+    var origReg = navigator.serviceWorker.register;
+    navigator.serviceWorker.register = function () {
+      try {
+        var res = origReg.apply(this, arguments);
+        if (res && typeof res.catch === 'function') {
+          return res.catch(function () {
+            return { scope: '/', active: null, installing: null, waiting: null, addEventListener: function () {} };
+          });
+        }
+        return res;
+      } catch (_) {
+        return Promise.resolve({ scope: '/', active: null, installing: null, waiting: null, addEventListener: function () {} });
+      }
+    };
+  }
 })();

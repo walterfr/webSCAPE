@@ -53,7 +53,9 @@ async function runTests() {
       'hasOwn: Object.hasOwn({ a: 1 }, "a"),' +
       'fromEntries: Object.fromEntries([["k", "v"]]),' +
       'replaceAll: "a-b-a".replaceAll("a", "z"),' +
-      'toSorted: [3, 1, 2].toSorted()' +
+      'toSorted: [3, 1, 2].toSorted(),' +
+      'hasStyleSheet: typeof CSSStyleSheet === "function",' +
+      'hasResizeObserver: typeof ResizeObserver === "function"' +
     '})',
     sandbox
   );
@@ -64,6 +66,8 @@ async function runTests() {
   assert.strictEqual(parsedPoly.fromEntries.k, 'v');
   assert.strictEqual(parsedPoly.replaceAll, 'z-b-z');
   assert.deepStrictEqual(parsedPoly.toSorted, [1, 2, 3]);
+  assert.strictEqual(parsedPoly.hasStyleSheet, true);
+  assert.strictEqual(parsedPoly.hasResizeObserver, true);
   console.log('   OK: Polyfills Chrome 68 validados.');
 
   console.log('--- [2/7] Testando Transpilador JS (ES2024 -> Chrome 68) ---');
@@ -109,6 +113,7 @@ async function runTests() {
     '<script src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>',
     '<script src="/static/chunk.js" integrity="sha384-abc"></script>',
     '<script>const a = window?.foo ?? "bar";</script>',
+    '<img src="/img/art.jpg" srcset="/img/art.jpg 1x, /img/art-2x.jpg 2x" loading="lazy">',
     '</head><body><h1>Teste</h1></body></html>'
   ].join('\n');
 
@@ -118,6 +123,8 @@ async function runTests() {
   assert(rewritten.indexOf('integrity=') === -1, 'Atributo integrity deve ser removido');
   assert(rewritten.indexOf('/client/polyfills-chrome68.js') !== -1, 'Polyfills devem ser injetados');
   assert(rewritten.indexOf('_nullishCoalesce') !== -1, 'Script inline deve ser transpilado');
+  assert(rewritten.indexOf('srcset="') !== -1 && rewritten.indexOf('art-2x.jpg') !== -1, 'srcset deve ser reescrito para o proxy');
+  assert(rewritten.indexOf('loading="lazy"') === -1 && rewritten.indexOf('loading="eager"') !== -1, 'loading=lazy deve virar eager');
   console.log('   OK: HTML Rewriter e AdBlock funcionando.');
 
   console.log('--- [5/7] Testando envio de formulários pelo proxy ---');
