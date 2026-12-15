@@ -112,6 +112,7 @@ async function runTests() {
     '<!DOCTYPE html><html><head>',
     '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">',
     '<script src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>',
+    '<script src="https://example.com/api?k&#x3D;1&amp;v&#x3D;2"></script>',
     '<script src="/static/chunk.js" integrity="sha384-abc"></script>',
     '<script>const a = window?.foo ?? "bar";</script>',
     '<img src="/img/art.jpg" srcset="/img/art.jpg 1x, /img/art-2x.jpg 2x" loading="lazy">',
@@ -126,6 +127,7 @@ async function runTests() {
   assert(rewritten.indexOf('_nullishCoalesce') !== -1, 'Script inline deve ser transpilado');
   assert(rewritten.indexOf('srcset="') !== -1 && rewritten.indexOf('art-2x.jpg') !== -1, 'srcset deve ser reescrito para o proxy');
   assert(rewritten.indexOf('loading="lazy"') === -1 && rewritten.indexOf('loading="eager"') !== -1, 'loading=lazy deve virar eager');
+  assert(rewritten.indexOf(encodeURIComponent('https://example.com/api?k=1&v=2')) !== -1, 'Entidades hex HTML (&#x3D;) devem ser decodificadas na URL');
   console.log('   OK: HTML Rewriter e AdBlock funcionando.');
 
   console.log('--- [5/11] Testando envio de formulários pelo proxy ---');
@@ -149,12 +151,56 @@ async function runTests() {
     },
     querySelectorAll: function () { return []; }
   };
-  var hookSandbox = { window: hookWindow, document: hookDocument, URL: URL };
+  function MockElement() { this._attrs = {}; }
+  MockElement.prototype.setAttribute = function (k, v) { this._attrs[k] = v; };
+  MockElement.prototype.getAttribute = function (k) { return this._attrs[k] !== undefined ? this._attrs[k] : null; };
+  MockElement.prototype.removeAttribute = function (k) { delete this._attrs[k]; };
+
+  function MockScript() { MockElement.call(this); this.tagName = 'SCRIPT'; }
+  MockScript.prototype = Object.create(MockElement.prototype);
+  Object.defineProperty(MockScript.prototype, 'src', {
+    configurable: true, enumerable: true,
+    get: function () { return this._attrs.src || ''; },
+    set: function (v) { this._attrs.src = v; }
+  });
+
+  function MockLink() { MockElement.call(this); this.tagName = 'LINK'; this.rel = 'stylesheet'; }
+  MockLink.prototype = Object.create(MockElement.prototype);
+  Object.defineProperty(MockLink.prototype, 'href', {
+    configurable: true, enumerable: true,
+    get: function () { return this._attrs.href || ''; },
+    set: function (v) { this._attrs.href = v; }
+  });
+
+  var hookSandbox = {
+    window: hookWindow,
+    document: hookDocument,
+    URL: URL,
+    Element: MockElement,
+    HTMLScriptElement: MockScript,
+    HTMLLinkElement: MockLink
+  };
   vm.createContext(hookSandbox);
   vm.runInContext(
     fs.readFileSync(path.join(__dirname, '../service/src/client-injected/proxy-hook.js'), 'utf8'),
     hookSandbox
   );
+
+  var mockScriptEl = new MockScript();
+  var ytKabukiUrl = 'https://www.youtube.com/s/_/kabuki/_/js/k=test/m=base';
+  mockScriptEl.src = ytKabukiUrl;
+  assert(mockScriptEl._attrs.src.indexOf('/proxy?url=') !== -1 && mockScriptEl._attrs.src.indexOf('&type=js') !== -1,
+    'script.src interno deve apontar para o proxy');
+  assert.strictEqual(mockScriptEl.src, ytKabukiUrl, 'Leitura de script.src deve devolver URL real para loader do YouTube');
+  assert.strictEqual(mockScriptEl.getAttribute('src'), ytKabukiUrl, 'getAttribute("src") deve devolver URL real para loader do YouTube');
+
+  var mockLinkEl = new MockLink();
+  var ytCssUrl = 'https://www.youtube.com/s/_/kabuki/_/ss/k=test/style.css';
+  mockLinkEl.href = ytCssUrl;
+  assert(mockLinkEl._attrs.href.indexOf('/proxy?url=') !== -1 && mockLinkEl._attrs.href.indexOf('&type=css') !== -1,
+    'link.href interno deve apontar para o proxy');
+  assert.strictEqual(mockLinkEl.href, ytCssUrl, 'Leitura de link.href deve devolver URL real');
+  assert.strictEqual(mockLinkEl.getAttribute('href'), ytCssUrl, 'getAttribute("href") deve devolver URL real');
 
   var form = {
     tagName: 'FORM',

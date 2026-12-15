@@ -147,6 +147,17 @@
     }
   }
 
+  function unwrapProxyUrl(value) {
+    if (!value || typeof value !== 'string') return value;
+    try {
+      if (isProxyUrl(value) || value.indexOf('/proxy?url=') === 0) {
+        var parsed = new URL(value, window.location.href);
+        return parsed.searchParams.get('url') || value;
+      }
+    } catch (_) {}
+    return value;
+  }
+
   function resolveTargetUrl(inputUrl) {
     if (!inputUrl || typeof inputUrl !== 'string') return inputUrl;
     var trimmed = inputUrl.replace(/&amp;/g, '&').trim();
@@ -276,8 +287,8 @@
     };
   }
 
-  // 2. Hook XMLHttpRequest.prototype.open
-  if (typeof XMLHttpRequest !== 'undefined') {
+  // 2. Hook XMLHttpRequest.prototype.open & responseURL
+  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
     var origOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url) {
       var args = Array.prototype.slice.call(arguments);
@@ -286,6 +297,18 @@
       }
       return origOpen.apply(this, args);
     };
+    try {
+      var xhrRespUrlDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseURL');
+      if (xhrRespUrlDesc && xhrRespUrlDesc.get) {
+        Object.defineProperty(XMLHttpRequest.prototype, 'responseURL', {
+          configurable: true,
+          enumerable: xhrRespUrlDesc.enumerable,
+          get: function () {
+            return unwrapProxyUrl(xhrRespUrlDesc.get.call(this));
+          }
+        });
+      }
+    } catch (_) {}
   }
 
   // 3. Hook navigator.sendBeacon (bloqueia telemetria pesada ou roteia)
@@ -330,9 +353,10 @@
     };
   }
 
-  // 5. Hook setAttribute para <script>, <link>, <iframe>, <a>, <video>, <source> dinâmicos
-  if (typeof Element !== 'undefined') {
+  // 5. Hook setAttribute/getAttribute para <script>, <link>, <iframe>, <a>, <video>, <source> dinâmicos
+  if (typeof Element !== 'undefined' && Element.prototype) {
     var origSetAttribute = Element.prototype.setAttribute;
+    var origGetAttribute = Element.prototype.getAttribute;
     Element.prototype.setAttribute = function (name, value) {
       var attr = String(name).toLowerCase();
       var tag = this.tagName ? this.tagName.toUpperCase() : '';
@@ -340,7 +364,8 @@
         if (tag === 'SCRIPT') {
           value = toProxyUrl(value, 'js');
         } else if (tag === 'LINK') {
-          value = toProxyUrl(value, 'css');
+          var isCssLink = this.rel === 'stylesheet' || /\.css(\?|$)/i.test(value);
+          value = toProxyUrl(value, isCssLink ? 'css' : 'raw');
         } else if (tag === 'A' || tag === 'FORM' || tag === 'IFRAME') {
           value = toProxyUrl(value, 'doc');
         } else if (tag === 'VIDEO' || tag === 'SOURCE') {
@@ -352,19 +377,47 @@
       }
       return origSetAttribute.call(this, name, value);
     };
+    if (typeof origGetAttribute === 'function') {
+      Element.prototype.getAttribute = function (name) {
+        var val = origGetAttribute.call(this, name);
+        var attr = String(name).toLowerCase();
+        var tag = this.tagName ? this.tagName.toUpperCase() : '';
+        if ((tag === 'SCRIPT' && attr === 'src') || (tag === 'LINK' && attr === 'href')) {
+          return unwrapProxyUrl(val);
+        }
+        return val;
+      };
+    }
   }
 
-  // Hook propriedade .src de HTMLScriptElement para chunks Webpack/Vite/Next.js dinâmicos
-  if (typeof HTMLScriptElement !== 'undefined') {
+  // Hook propriedade .src de HTMLScriptElement para chunks Webpack/Closure/Vite dinâmicos + leitura da URL real
+  if (typeof HTMLScriptElement !== 'undefined' && HTMLScriptElement.prototype) {
     var scriptSrcDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
-    if (scriptSrcDesc && scriptSrcDesc.set) {
+    if (scriptSrcDesc && scriptSrcDesc.set && scriptSrcDesc.get) {
       Object.defineProperty(HTMLScriptElement.prototype, 'src', {
         configurable: true,
         enumerable: true,
-        get: function () { return scriptSrcDesc.get.call(this); },
+        get: function () { return unwrapProxyUrl(scriptSrcDesc.get.call(this)); },
         set: function (val) {
-          this.removeAttribute('integrity');
-          return scriptSrcDesc.set.call(this, toProxyUrl(String(val), 'js'));
+          if (typeof this.removeAttribute === 'function') this.removeAttribute('integrity');
+          return scriptSrcDesc.set.call(this, val ? toProxyUrl(String(val), 'js') : val);
+        }
+      });
+    }
+  }
+
+  // Hook propriedade .href de HTMLLinkElement para manter leitura da URL real pelo app (YouTube/Boq/Closure)
+  if (typeof HTMLLinkElement !== 'undefined' && HTMLLinkElement.prototype) {
+    var linkHrefDesc = Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype, 'href');
+    if (linkHrefDesc && linkHrefDesc.set && linkHrefDesc.get) {
+      Object.defineProperty(HTMLLinkElement.prototype, 'href', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return unwrapProxyUrl(linkHrefDesc.get.call(this)); },
+        set: function (val) {
+          var s = val ? String(val) : '';
+          var isCss = this.rel === 'stylesheet' || /\.css(\?|$)/i.test(s);
+          return linkHrefDesc.set.call(this, val ? toProxyUrl(s, isCss ? 'css' : 'raw') : val);
         }
       });
     }
