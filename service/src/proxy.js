@@ -23,6 +23,7 @@ var transpiler = require('./transpiler');
 var htmlRewriter = require('./html-rewriter');
 var adblock = require('./adblock');
 var originMap = require('./origin-map');
+var mediaFilter = require('./media-filter');
 
 var caBundle = null;
 (function loadCaBundle() {
@@ -49,7 +50,87 @@ var USER_AGENTS = {
 };
 
 var currentUAMode = 'desktop';
+var liteMode = false;
+var videoConfig = {
+  enabled: true,
+  maxHeight: 1080,
+  maxFps: 60,
+  h264Only: false
+};
+var siteOverrides = Object.create(null); // host normalizado -> { uaMode?, videoLimitOff? }
 var cookieJar = Object.create(null); // host -> { name: value }
+
+function getEffectiveUA(parsedUrl, forceDesktop) {
+  if (forceDesktop) return USER_AGENTS.desktop;
+  var host = parsedUrl && parsedUrl.hostname ? parsedUrl.hostname.toLowerCase() : '';
+  var norm = adblock.normalizeHost(host);
+
+  if (/(^|\.)challenges\.cloudflare\.com$/i.test(host)) {
+    return USER_AGENTS.desktop;
+  }
+  if (norm && siteOverrides[norm] && siteOverrides[norm].uaMode && USER_AGENTS[siteOverrides[norm].uaMode]) {
+    return USER_AGENTS[siteOverrides[norm].uaMode];
+  }
+  if (/^(?:www\.|m\.)?youtube\.com$/i.test(host) && parsedUrl.pathname && parsedUrl.pathname.indexOf('/tv') === 0) {
+    return USER_AGENTS.tv;
+  }
+  if (host === 'm.youtube.com') {
+    return USER_AGENTS.mobile;
+  }
+  if (currentUAMode === 'tv' && /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/i.test(host)) {
+    return USER_AGENTS.desktop;
+  }
+  return USER_AGENTS[currentUAMode] || USER_AGENTS.desktop;
+}
+
+function getEffectiveVideoConfig(pageHost) {
+  var norm = adblock.normalizeHost(pageHost || '');
+  var ov = norm ? siteOverrides[norm] : null;
+  return {
+    enabled: videoConfig.enabled && !(ov && ov.videoLimitOff),
+    maxHeight: videoConfig.maxHeight,
+    maxFps: videoConfig.maxFps,
+    h264Only: videoConfig.h264Only
+  };
+}
+
+function getPageHostForRequest(req, requestProxyBase, fallbackTargetUrl) {
+  var candidates = [];
+  if (req && req.headers) {
+    var refTarget = getProxiedTargetUrl(req.headers['referer'], requestProxyBase, req._rootProxyBase);
+    if (refTarget) candidates.push(refTarget);
+    if (req.headers.origin) {
+      var mappedOrigin = originMap.getOriginalOrigin(req.headers.origin);
+      if (mappedOrigin) candidates.push(mappedOrigin);
+    }
+  }
+  var lastDoc = originMap.getLastDocumentTarget(requestProxyBase);
+  if (lastDoc) candidates.push(lastDoc);
+  if (fallbackTargetUrl) candidates.push(fallbackTargetUrl);
+
+  for (var i = 0; i < candidates.length; i++) {
+    try {
+      var h = new URL(candidates[i]).hostname;
+      if (h) return h.toLowerCase();
+    } catch (_) {}
+  }
+  return '';
+}
+
+function isCloudflareChallengeResponse(upRes, bodyText) {
+  if (!upRes) return false;
+  var cfMitigated = String(upRes.headers['cf-mitigated'] || '').toLowerCase();
+  if (cfMitigated === 'challenge') return true;
+  var serverTiming = String(upRes.headers['server-timing'] || '');
+  if (serverTiming.indexOf('chlray') !== -1) return true;
+  var status = upRes.statusCode || 200;
+  if ((status === 403 || status === 503) && bodyText) {
+    if (bodyText.indexOf('/cdn-cgi/challenge-platform/') !== -1 || bodyText.indexOf('cf-browser-verification') !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isPublicAddress(address, family) {
   if (family === 4) {
@@ -238,13 +319,8 @@ function fetchUpstream(targetUrl, req, redirectsLeft, proxyBase, callback) {
   var isHttps = parsed.protocol === 'https:';
   var transport = isHttps ? https : http;
 
-  var effectiveUA = USER_AGENTS[currentUAMode] || USER_AGENTS.desktop;
-  // Otimização para YouTube: m.youtube.com deve sempre usar User-Agent Mobile para não travar a RAM da TV
-  if (/^(?:m\.)?youtube\.com$/i.test(parsed.hostname) || /youtu\.be$/i.test(parsed.hostname)) {
-    if (parsed.hostname === 'm.youtube.com' || currentUAMode === 'mobile') {
-      effectiveUA = USER_AGENTS.mobile;
-    }
-  }
+  var effectiveUA = getEffectiveUA(parsed, !!(req && req._forceDesktopUA));
+  if (req) req._effectiveUA = effectiveUA;
 
   var headers = {
     'User-Agent': effectiveUA,
@@ -341,7 +417,15 @@ function fetchUpstream(targetUrl, req, redirectsLeft, proxyBase, callback) {
       } catch (_) {
         nextUrl = upRes.headers.location;
       }
-      var redirectedReq = { method: 'GET', headers: req.headers, _webosTypeHint: req._webosTypeHint };
+      var redirectedReq = {
+        method: 'GET',
+        headers: req.headers,
+        _webosTypeHint: req._webosTypeHint,
+        _allowLocalTargets: req._allowLocalTargets,
+        _rootProxyBase: req._rootProxyBase,
+        _forceDesktopUA: req._forceDesktopUA,
+        _cfRetried: req._cfRetried
+      };
       return fetchUpstream(nextUrl, redirectedReq, redirectsLeft - 1, proxyBase, callback);
     }
 
@@ -405,11 +489,14 @@ function createProxyServer(port, host, options) {
         engine: 'webos5-chrome68-transpiler',
         proxyBase: proxyBase,
         userAgentMode: currentUAMode,
+        liteMode: liteMode,
+        video: videoConfig,
+        siteOverrides: siteOverrides,
         adblock: adblock.getStats()
       }));
     }
 
-    // 2. Config Endpoint (AdBlock toggle, User-Agent mode, Limpar Cache/Cookies)
+    // 2. Config Endpoint (AdBlock toggle, User-Agent mode, Lite mode, Video limits, Site overrides, Limpar Cache)
     if (pathname === '/config' && req.method === 'POST') {
       if (!hasValidControlToken(req.headers['x-webos-control-token'], controlToken)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -420,11 +507,73 @@ function createProxyServer(port, host, options) {
       req.on('end', function () {
         try {
           var payload = JSON.parse(Buffer.concat(bodyChunks).toString('utf8') || '{}');
+          var applyVideoConfig = function (v) {
+            if (!v || typeof v !== 'object') return;
+            if (typeof v.enabled === 'boolean') videoConfig.enabled = v.enabled;
+            if (typeof v.maxHeight === 'number' && v.maxHeight >= 240 && v.maxHeight <= 4320) {
+              videoConfig.maxHeight = v.maxHeight;
+            }
+            if (typeof v.maxFps === 'number' && v.maxFps >= 15 && v.maxFps <= 120) {
+              videoConfig.maxFps = v.maxFps;
+            }
+            if (typeof v.h264Only === 'boolean') videoConfig.h264Only = v.h264Only;
+          };
+          var applySiteOverride = function (entry) {
+            if (!entry || !entry.host) return;
+            var norm = adblock.normalizeHost(String(entry.host));
+            if (!norm) return;
+            var current = siteOverrides[norm] ? Object.assign({}, siteOverrides[norm]) : {};
+            if (entry.uaMode === null) {
+              delete current.uaMode;
+            } else if (entry.uaMode && USER_AGENTS[entry.uaMode]) {
+              current.uaMode = entry.uaMode;
+            }
+            if (typeof entry.videoLimitOff === 'boolean') {
+              if (entry.videoLimitOff) current.videoLimitOff = true;
+              else delete current.videoLimitOff;
+            }
+            if (Object.keys(current).length > 0) siteOverrides[norm] = current;
+            else delete siteOverrides[norm];
+            if (typeof entry.adblockOff === 'boolean') {
+              adblock.setSiteAllowed(norm, entry.adblockOff);
+            }
+          };
+
+          if (payload.syncPrefs && typeof payload.syncPrefs === 'object') {
+            var sp = payload.syncPrefs;
+            if (typeof sp.adblock === 'boolean') adblock.setEnabled(sp.adblock);
+            if (sp.userAgentMode && USER_AGENTS[sp.userAgentMode]) currentUAMode = sp.userAgentMode;
+            if (typeof sp.liteMode === 'boolean') liteMode = sp.liteMode;
+            if (sp.video) applyVideoConfig(sp.video);
+            if (Array.isArray(sp.whitelistedHosts)) adblock.setWhitelistedHosts(sp.whitelistedHosts);
+            if (sp.siteOverrides && typeof sp.siteOverrides === 'object') {
+              siteOverrides = Object.create(null);
+              Object.keys(sp.siteOverrides).forEach(function (h) {
+                var item = sp.siteOverrides[h] || {};
+                applySiteOverride({
+                  host: h,
+                  uaMode: item.uaMode,
+                  videoLimitOff: item.videoLimitOff,
+                  adblockOff: item.adblockOff
+                });
+              });
+            }
+          }
+
           if (typeof payload.adblock === 'boolean') {
             adblock.setEnabled(payload.adblock);
           }
           if (payload.userAgentMode && USER_AGENTS[payload.userAgentMode]) {
             currentUAMode = payload.userAgentMode;
+          }
+          if (typeof payload.liteMode === 'boolean') {
+            liteMode = payload.liteMode;
+          }
+          if (payload.video) {
+            applyVideoConfig(payload.video);
+          }
+          if (payload.siteOverride) {
+            applySiteOverride(payload.siteOverride);
           }
           if (payload.clearSession) {
             cookieJar = Object.create(null);
@@ -433,6 +582,9 @@ function createProxyServer(port, host, options) {
           res.end(JSON.stringify({
             ok: true,
             userAgentMode: currentUAMode,
+            liteMode: liteMode,
+            video: videoConfig,
+            siteOverrides: siteOverrides,
             adblock: adblock.getStats()
           }));
         } catch (err) {
@@ -536,7 +688,8 @@ function createProxyServer(port, host, options) {
         return;
       }
 
-      if (adblock.shouldBlock(targetUrl)) {
+      var pageHost = getPageHostForRequest(req, requestProxyBase, targetUrl);
+      if (adblock.shouldBlock(targetUrl, pageHost)) {
         if (typeHint === 'js') {
           res.writeHead(200, { 'Content-Type': 'application/javascript' });
           return res.end('/* blocked by webOS AdBlock */');
@@ -545,8 +698,35 @@ function createProxyServer(port, host, options) {
         return res.end();
       }
 
-      req._webosTypeHint = typeHint;
-      fetchUpstream(targetUrl, req, 5, requestProxyBase, function (err, upRes, finalUrl) {
+      var blockedHeaders = {
+        'x-frame-options': true,
+        'content-security-policy': true,
+        'content-security-policy-report-only': true,
+        'cross-origin-embedder-policy': true,
+        'cross-origin-opener-policy': true,
+        'cross-origin-resource-policy': true,
+        'strict-transport-security': true,
+        'content-encoding': true,
+        'content-length': true,
+        'transfer-encoding': true,
+        'set-cookie': true,
+        'access-control-allow-origin': true
+      };
+
+      function applyUpstreamHeaders(upRes, finalUrl) {
+        var headerKeys = Object.keys(upRes.headers);
+        for (var i = 0; i < headerKeys.length; i++) {
+          var k = headerKeys[i].toLowerCase();
+          if (!blockedHeaders[k] && upRes.headers[headerKeys[i]] !== undefined) {
+            try {
+              res.setHeader(headerKeys[i], upRes.headers[headerKeys[i]]);
+            } catch (_) {}
+          }
+        }
+        setCorsHeaders(res, req.headers.origin, proxyBase, upRes, finalUrl);
+      }
+
+      function handleUpstreamResponse(err, upRes, finalUrl) {
         if (err) {
           res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8' });
           return res.end(
@@ -567,53 +747,29 @@ function createProxyServer(port, host, options) {
         var contentType = String(upRes.headers['content-type'] || '').toLowerCase();
         var isHTML = typeHint === 'doc' || contentType.indexOf('text/html') !== -1 || contentType.indexOf('application/xhtml+xml') !== -1;
         if (typeHint === 'doc' && isHTML) originMap.setLastDocumentTarget(requestProxyBase, finalUrl);
+        var isManifest = mediaFilter.isManifest(finalUrl, contentType);
         var isJS =
-          typeHint === 'js' ||
-          contentType.indexOf('javascript') !== -1 ||
-          contentType.indexOf('ecmascript') !== -1 ||
-          /\.m?js(\?|$)/i.test(finalUrl);
-        var isCSS = typeHint === 'css' || contentType.indexOf('text/css') !== -1 || /\.css(\?|$)/i.test(finalUrl);
-
-        // Copia cabeçalhos seguros removendo bloqueios de iframe e CSP
-        var blockedHeaders = {
-          'x-frame-options': true,
-          'content-security-policy': true,
-          'content-security-policy-report-only': true,
-          'cross-origin-embedder-policy': true,
-          'cross-origin-opener-policy': true,
-          'cross-origin-resource-policy': true,
-          'strict-transport-security': true,
-          'content-encoding': true,
-          'content-length': true,
-          'transfer-encoding': true,
-          'set-cookie': true,
-          'access-control-allow-origin': true
-        };
-
-        var headerKeys = Object.keys(upRes.headers);
-        for (var i = 0; i < headerKeys.length; i++) {
-          var k = headerKeys[i].toLowerCase();
-          if (!blockedHeaders[k] && upRes.headers[headerKeys[i]] !== undefined) {
-            try {
-              res.setHeader(headerKeys[i], upRes.headers[headerKeys[i]]);
-            } catch (_) {}
-          }
-        }
-        setCorsHeaders(res, req.headers.origin, proxyBase, upRes, finalUrl);
+          !isManifest && (
+            typeHint === 'js' ||
+            contentType.indexOf('javascript') !== -1 ||
+            contentType.indexOf('ecmascript') !== -1 ||
+            /\.m?js(\?|$)/i.test(finalUrl)
+          );
+        var isCSS = !isManifest && (typeHint === 'css' || contentType.indexOf('text/css') !== -1 || /\.css(\?|$)/i.test(finalUrl));
 
         // Se for mídia binária, imagem, fonte ou vídeo, faz stream direto sem carregar em RAM
-        if (!isHTML && !isJS && !isCSS) {
+        if (!isHTML && !isJS && !isCSS && !isManifest) {
+          applyUpstreamHeaders(upRes, finalUrl);
           res.writeHead(upRes.statusCode || 200);
           var rawStream = decodeStream(upRes);
           rawStream.on('error', function () { res.end(); });
           return rawStream.pipe(res);
         }
 
-        // Acumula texto para transpilar HTML / JS / CSS
+        // Acumula texto para transpilar HTML / JS / CSS ou filtrar manifestos HLS/DASH
         var decoded = decodeStream(upRes);
         var chunks = [];
         var totalBytes = 0;
-        var MAX_TEXT_BYTES = 32 * 1024 * 1024; // 32 MB (suporta bundles grandes como YouTube sem truncar)
 
         decoded.on('data', function (chunk) {
           totalBytes += chunk.length;
@@ -627,11 +783,50 @@ function createProxyServer(port, host, options) {
 
         decoded.on('end', function () {
           var rawText = Buffer.concat(chunks).toString('utf8');
-          var outputText = rawText;
+          var isHtmlDoc = isHTML && (typeHint !== 'xhr' || contentType.indexOf('text/html') !== -1);
+          var isChallenge = isHtmlDoc && isCloudflareChallengeResponse(upRes, rawText);
 
-          if (isHTML && (typeHint !== 'xhr' || contentType.indexOf('text/html') !== -1)) {
-            outputText = htmlRewriter.rewriteHTML(rawText, finalUrl, requestProxyBase);
+          // Cloudflare auto-fallback (TV Tools): tenta novamente com Desktop UA quando challenge bloqueia UA TV/Mobile
+          if (isChallenge && !req._cfRetried && req._effectiveUA !== USER_AGENTS.desktop) {
+            try {
+              var challengeNormHost = adblock.normalizeHost(new URL(finalUrl).hostname);
+              if (challengeNormHost) {
+                siteOverrides[challengeNormHost] = Object.assign({}, siteOverrides[challengeNormHost] || {}, { uaMode: 'desktop' });
+              }
+            } catch (_) {}
+            var retryReq = {
+              method: req.method,
+              headers: req.headers,
+              _webosTypeHint: req._webosTypeHint,
+              _allowLocalTargets: req._allowLocalTargets,
+              _rootProxyBase: req._rootProxyBase,
+              _forceDesktopUA: true,
+              _cfRetried: true
+            };
+            return fetchUpstream(finalUrl, retryReq, 5, requestProxyBase, handleUpstreamResponse);
+          }
+
+          applyUpstreamHeaders(upRes, finalUrl);
+          var outputText = rawText;
+          var finalHost = '';
+          try { finalHost = new URL(finalUrl).hostname.toLowerCase(); } catch (_) {}
+          var activeHost = finalHost || pageHost;
+          var pageVideoCfg = getEffectiveVideoConfig(activeHost);
+
+          if (isHtmlDoc) {
+            outputText = htmlRewriter.rewriteHTML(rawText, finalUrl, requestProxyBase, {
+              liteMode: liteMode,
+              videoConfig: pageVideoCfg,
+              effectiveUA: req._effectiveUA,
+              isChallenge: isChallenge,
+              pageHost: finalHost
+            });
             res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          } else if (isManifest) {
+            outputText = mediaFilter.filterManifest(rawText, pageVideoCfg);
+            if (upRes.headers['content-type']) {
+              res.setHeader('Content-Type', upRes.headers['content-type']);
+            }
           } else if (isJS) {
             outputText = transpiler.transpileJS(rawText, finalUrl);
             res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -645,7 +840,10 @@ function createProxyServer(port, host, options) {
           res.writeHead(upRes.statusCode || 200);
           res.end(outBuf);
         });
-      });
+      }
+
+      req._webosTypeHint = typeHint;
+      fetchUpstream(targetUrl, req, 5, requestProxyBase, handleUpstreamResponse);
       return;
     }
 

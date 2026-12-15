@@ -69,8 +69,17 @@ function rewriteSrcset(srcset, targetUrl, proxyBase) {
   return rewritten.join(', ');
 }
 
-function rewriteHTML(html, targetUrl, proxyBase) {
+function rewriteHTML(html, targetUrl, proxyBase, options) {
   if (!html || typeof html !== 'string') return html;
+
+  var opts = options || {};
+  var pageHost = opts.pageHost || '';
+  if (!pageHost) {
+    try {
+      pageHost = new URL(targetUrl).hostname.toLowerCase();
+    } catch (_) {}
+  }
+  var isChallenge = !!opts.isChallenge;
 
   var out = html;
 
@@ -88,7 +97,7 @@ function rewriteHTML(html, targetUrl, proxyBase) {
       var rawSrc = srcMatch[1] || srcMatch[2] || srcMatch[3] || '';
       var resolved = resolveUrl(rawSrc, targetUrl);
       if (resolved) {
-        if (adblock.shouldBlock(resolved)) {
+        if (!isChallenge && adblock.shouldBlock(resolved, pageHost)) {
           return '<!-- blocked ad script: ' + resolved + ' -->';
         }
         var proxiedSrc = makeProxyUrl(resolved, proxyBase, 'js');
@@ -149,7 +158,7 @@ function rewriteHTML(html, targetUrl, proxyBase) {
       var rawUrl = m[1] || m[2] || m[3] || '';
       var resolved = resolveUrl(rawUrl, targetUrl);
       if (resolved) {
-        if (adblock.shouldBlock(resolved)) {
+        if (!isChallenge && adblock.shouldBlock(resolved, pageHost)) {
           return t === 'iframe' ? '<!-- blocked ad iframe -->' : full;
         }
         var typeHint = (t === 'iframe' || t === 'form') ? 'doc' : 'raw';
@@ -174,13 +183,35 @@ function rewriteHTML(html, targetUrl, proxyBase) {
     return '<' + tag + updatedAttrs + '>';
   });
 
-  // 7. Injeta polyfills do Chrome 68 e proxy-hook no topo do <head>
+  // 7. Injeta configuração por página, polyfills do Chrome 68, proxy-hook e CSS cosmético/Lite no topo do <head>
+  var pageConfig = {
+    host: pageHost,
+    liteMode: !isChallenge && !!opts.liteMode,
+    isChallenge: isChallenge,
+    ua: opts.effectiveUA || '',
+    video: opts.videoConfig || { enabled: true, maxHeight: 1080, maxFps: 60, h264Only: false }
+  };
+  var safePageConfigJson = JSON.stringify(pageConfig).replace(/</g, '\\u003c');
+
+  var styleInjections = '';
+  if (!isChallenge) {
+    var cosmeticCSS = adblock.getCosmeticCSS(pageHost);
+    if (cosmeticCSS) {
+      styleInjections += '<style id="webscape-cosmetic">' + cosmeticCSS + '</style>\n';
+    }
+    if (opts.liteMode) {
+      styleInjections += '<style id="webscape-lite">*,*::before,*::after{animation-duration:0.001ms!important;animation-iteration-count:1!important;transition-duration:0.001ms!important;scroll-behavior:auto!important;}</style>\n';
+    }
+  }
+
   var injection =
     '\n<!-- webSCAPE Runtime -->\n' +
     '<script>' +
-    'window.__WEBOS_PROXY_BASE__=' + JSON.stringify(proxyBase) + ';' +
-    'window.__WEBOS_PROXY_TARGET__=' + JSON.stringify(targetUrl) + ';' +
+    'window.__WEBOS_PROXY_BASE__=' + JSON.stringify(proxyBase).replace(/</g, '\\u003c') + ';' +
+    'window.__WEBOS_PROXY_TARGET__=' + JSON.stringify(targetUrl).replace(/</g, '\\u003c') + ';' +
+    'window.__WEBOS_PAGE_CONFIG__=' + safePageConfigJson + ';' +
     '</script>\n' +
+    styleInjections +
     '<script src="' + proxyBase + '/client/polyfills-chrome68.js"></script>\n' +
     '<script src="' + proxyBase + '/client/proxy-hook.js"></script>\n';
 

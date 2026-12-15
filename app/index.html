@@ -108,12 +108,12 @@
     <video id="native-video-el" class="native-video" controls autoplay preload="auto"></video>
   </div>
 
-  <!-- Modal de Ações Rápidas (Segurar OK ou Botão Amarelo - Estilo Wren) -->
+  <!-- Modal de Ações Rápidas (Segurar OK ou Botão Amarelo - Estilo Wren + TV Tools) -->
   <div id="quick-actions-modal" class="quick-modal hidden">
     <div class="quick-card">
       <div class="quick-header">
-        <h2 class="quick-title">⚡ Ações Rápidas</h2>
-        <span class="quick-subtitle">Segurar OK / Botão Amarelo</span>
+        <h2 class="quick-title">⚡ Ações Rápidas &amp; TV Tools</h2>
+        <span id="qa-site-label" class="quick-subtitle">Global</span>
       </div>
       <div class="quick-grid">
         <button id="qa-reload" class="tv-btn quick-btn focusable">
@@ -130,7 +130,15 @@
         </button>
         <button id="qa-ua" class="tv-btn quick-btn focusable">
           <span class="qa-icon">🖥️</span>
-          <span class="qa-label">Modo UA: <strong id="qa-ua-val">Desktop</strong></span>
+          <span class="qa-label">UA: <strong id="qa-ua-val">Desktop</strong></span>
+        </button>
+        <button id="qa-video" class="tv-btn quick-btn focusable">
+          <span class="qa-icon">🎬</span>
+          <span class="qa-label">Vídeo: <strong id="qa-video-val">1080p</strong></span>
+        </button>
+        <button id="qa-lite" class="tv-btn quick-btn focusable">
+          <span class="qa-icon">⚡</span>
+          <span class="qa-label">Modo Lite: <strong id="qa-lite-val">OFF</strong></span>
         </button>
         <button id="qa-home" class="tv-btn quick-btn focusable">
           <span class="qa-icon">⌂</span>
@@ -140,8 +148,12 @@
           <span class="qa-icon">🗑️</span>
           <span class="qa-label">Limpar Sessão</span>
         </button>
+        <button id="qa-close-tab" class="tv-btn quick-btn focusable">
+          <span class="qa-icon">✕</span>
+          <span class="qa-label">Fechar Aba</span>
+        </button>
       </div>
-      <button id="qa-close" class="tv-btn danger-btn quick-close-btn focusable">✕ Fechar (Voltar)</button>
+      <button id="qa-close" class="tv-btn danger-btn quick-close-btn focusable">✕ Fechar Menu (Voltar)</button>
     </div>
   </div>
 

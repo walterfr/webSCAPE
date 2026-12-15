@@ -12,7 +12,7 @@
 
   var SPEED_DIAL_SITES = [
     { name: 'Google', url: 'https://www.google.com.br', color: '#2563eb', icon: 'G' },
-    { name: 'YouTube Web', url: 'https://m.youtube.com', color: '#dc2626', icon: '▶' },
+    { name: 'YouTube TV', url: 'https://www.youtube.com/tv', color: '#dc2626', icon: '▶' },
     { name: 'Globo / G1', url: 'https://g1.globo.com', color: '#b91c1c', icon: 'G1' },
     { name: 'Wikipedia', url: 'https://pt.wikipedia.org', color: '#475569', icon: 'W' },
     { name: 'Reddit', url: 'https://old.reddit.com', color: '#ea580c', icon: 'R' },
@@ -21,17 +21,28 @@
     { name: 'GitHub', url: 'https://github.com', color: '#1e293b', icon: 'GH' }
   ];
 
+  var MAX_TABS = 8;
+  var PREFS_KEY = 'webscape_prefs_v1';
   var ZOOM_LEVELS = [1, 1.25, 1.5, 0.85];
   var UA_MODES = ['desktop', 'mobile', 'tv'];
   var UA_LABELS = { desktop: 'Desktop', mobile: 'Mobile', tv: 'SmartTV' };
+  var VIDEO_PRESETS = [
+    { label: '1080p', maxHeight: 1080, maxFps: 60, h264Only: false },
+    { label: '720p', maxHeight: 720, maxFps: 60, h264Only: false },
+    { label: '720p H.264', maxHeight: 720, maxFps: 30, h264Only: true },
+    { label: '480p H.264', maxHeight: 480, maxFps: 30, h264Only: true }
+  ];
 
   var state = {
     tabs: [],
     activeTabId: null,
     zoomIndex: 0,
     uaIndex: 0,
+    videoPresetIndex: 0,
+    liteMode: false,
     adblockEnabled: true,
     adblockCount: 0,
+    siteOverrides: {},
     serviceOnline: false,
     chromeCollapsed: false
   };
@@ -65,6 +76,7 @@
   var btnClearSession = document.getElementById('btn-clear-session');
   var toastEl = document.getElementById('tv-toast');
   var quickActionsModal = document.getElementById('quick-actions-modal');
+  var qaSiteLabel = document.getElementById('qa-site-label');
   var qaReload = document.getElementById('qa-reload');
   var qaZoom = document.getElementById('qa-zoom');
   var qaZoomVal = document.getElementById('qa-zoom-val');
@@ -72,9 +84,65 @@
   var qaAdblockVal = document.getElementById('qa-adblock-val');
   var qaUa = document.getElementById('qa-ua');
   var qaUaVal = document.getElementById('qa-ua-val');
+  var qaVideo = document.getElementById('qa-video');
+  var qaVideoVal = document.getElementById('qa-video-val');
+  var qaLite = document.getElementById('qa-lite');
+  var qaLiteVal = document.getElementById('qa-lite-val');
   var qaHome = document.getElementById('qa-home');
   var qaClear = document.getElementById('qa-clear');
+  var qaCloseTab = document.getElementById('qa-close-tab');
   var qaClose = document.getElementById('qa-close');
+
+  function normalizeHost(host) {
+    return String(host || '').trim().toLowerCase().replace(/^www\./, '');
+  }
+
+  function getHostFromUrl(url) {
+    if (!url || url.indexOf('http') !== 0) return '';
+    try {
+      return normalizeHost(new URL(url).hostname);
+    } catch (_) {
+      var m = String(url).match(/^https?:\/\/([^/:?#]+)/i);
+      return m ? normalizeHost(m[1]) : '';
+    }
+  }
+
+  function getActiveSiteHost() {
+    var tab = getActiveTab();
+    return tab && tab.url ? getHostFromUrl(tab.url) : '';
+  }
+
+  function loadPrefs() {
+    try {
+      var raw = localStorage.getItem(PREFS_KEY);
+      if (!raw) return;
+      var saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return;
+      if (typeof saved.liteMode === 'boolean') state.liteMode = saved.liteMode;
+      if (typeof saved.videoPresetIndex === 'number' && VIDEO_PRESETS[saved.videoPresetIndex]) {
+        state.videoPresetIndex = saved.videoPresetIndex;
+      }
+      if (typeof saved.adblockEnabled === 'boolean') state.adblockEnabled = saved.adblockEnabled;
+      if (typeof saved.uaIndex === 'number' && UA_MODES[saved.uaIndex]) {
+        state.uaIndex = saved.uaIndex;
+      }
+      if (saved.siteOverrides && typeof saved.siteOverrides === 'object') {
+        state.siteOverrides = saved.siteOverrides;
+      }
+    } catch (_) {}
+  }
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({
+        liteMode: state.liteMode,
+        videoPresetIndex: state.videoPresetIndex,
+        adblockEnabled: state.adblockEnabled,
+        uaIndex: state.uaIndex,
+        siteOverrides: state.siteOverrides
+      }));
+    } catch (_) {}
+  }
 
   var toastTimer = null;
   function showToast(msg) {
@@ -89,6 +157,28 @@
   // 1. Acorda o JS Service nativo no webOS via PalmServiceBridge (Luna Bus)
   var lunaBridge = null;
   var proxyControlToken = '';
+  var prefsSynced = false;
+
+  function syncPrefsToProxy() {
+    if (!proxyControlToken) return;
+    prefsSynced = true;
+    var preset = VIDEO_PRESETS[state.videoPresetIndex] || VIDEO_PRESETS[0];
+    sendProxyConfig({
+      syncPrefs: {
+        liteMode: state.liteMode,
+        userAgentMode: UA_MODES[state.uaIndex],
+        adblock: state.adblockEnabled,
+        video: {
+          enabled: true,
+          maxHeight: preset.maxHeight,
+          maxFps: preset.maxFps,
+          h264Only: preset.h264Only
+        },
+        siteOverrides: state.siteOverrides
+      }
+    });
+  }
+
   function startLunaService() {
     try {
       if (typeof PalmServiceBridge !== 'undefined') {
@@ -101,6 +191,7 @@
               proxyControlToken = res.controlToken || proxyControlToken;
               proxyEndpointDisplay.textContent = proxyBase;
               updateServiceUI(true, res.adblock);
+              if (proxyControlToken && !prefsSynced) syncPrefsToProxy();
             }
           } catch (_) {}
         };
@@ -166,6 +257,15 @@
 
   // 3. Gerenciamento de Abas com Suspensão Automática de Memória
   function createTab(initialUrl) {
+    if (state.tabs.length >= MAX_TABS) {
+      var lru = null;
+      for (var i = 0; i < state.tabs.length; i++) {
+        var t = state.tabs[i];
+        if (t.id === state.activeTabId) continue;
+        if (!lru || (t.lastAccessed || 0) < (lru.lastAccessed || 0)) lru = t;
+      }
+      if (lru) closeTab(lru.id);
+    }
     var id = 'tab_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
     var tab = {
       id: id,
@@ -173,7 +273,8 @@
       url: initialUrl || '',
       history: initialUrl ? [initialUrl] : [],
       historyIndex: initialUrl ? 0 : -1,
-      mediaUrls: []
+      mediaUrls: [],
+      lastAccessed: Date.now()
     };
     state.tabs.push(tab);
     switchTab(id);
@@ -190,6 +291,7 @@
   function switchTab(tabId) {
     state.activeTabId = tabId;
     var tab = getActiveTab();
+    if (tab) tab.lastAccessed = Date.now();
     renderTabs();
     if (!tab) return;
 
@@ -199,6 +301,7 @@
       browserFrame.src = 'about:blank';
       browserFrame.classList.add('hidden');
       homeScreen.classList.remove('hidden');
+      applyZoomForCurrentTab();
     } else {
       urlInput.value = tab.url;
       homeScreen.classList.add('hidden');
@@ -300,9 +403,10 @@
     loadUrlInFrame(targetUrl);
   }
 
-  function loadUrlInFrame(targetUrl) {
+  function loadUrlInFrame(targetUrl, forceReload) {
     var proxied = proxyBase + '/proxy?url=' + encodeURIComponent(targetUrl) + '&type=doc';
-    if (browserFrame.src !== proxied) {
+    if (forceReload) proxied += '&_t=' + Date.now();
+    if (forceReload || browserFrame.src !== proxied) {
       browserFrame.src = proxied;
     }
   }
@@ -370,43 +474,149 @@
     }
   }
 
-  function cycleZoom() {
-    state.zoomIndex = (state.zoomIndex + 1) % ZOOM_LEVELS.length;
-    var z = ZOOM_LEVELS[state.zoomIndex];
-    zoomLabel.textContent = Math.round(z * 100) + '%';
-    if (qaZoomVal) qaZoomVal.textContent = Math.round(z * 100) + '%';
-    showToast('Zoom da página: ' + Math.round(z * 100) + '%');
-    if (browserFrame.contentWindow) {
+  function getZoomIndexForHost(host) {
+    var ov = host && state.siteOverrides[host];
+    if (ov && typeof ov.zoomIndex === 'number' && ZOOM_LEVELS[ov.zoomIndex] !== undefined) {
+      return ov.zoomIndex;
+    }
+    return state.zoomIndex;
+  }
+
+  function applyZoomForCurrentTab() {
+    var host = getActiveSiteHost();
+    var zIdx = getZoomIndexForHost(host);
+    var z = ZOOM_LEVELS[zIdx] || 1;
+    var label = Math.round(z * 100) + '%';
+    zoomLabel.textContent = label;
+    if (qaZoomVal) qaZoomVal.textContent = label;
+    if (host && browserFrame.contentWindow) {
       browserFrame.contentWindow.postMessage({ type: 'WEBOS_CMD_ZOOM', zoom: z }, '*');
     }
   }
 
-  function toggleAdblock() {
+  function updateQuickActionsUI() {
+    var host = getActiveSiteHost();
+    var ov = host && state.siteOverrides[host];
+    if (qaSiteLabel) qaSiteLabel.textContent = host ? ('Site: ' + host) : 'Global (Tela Inicial)';
+
+    var zIdx = getZoomIndexForHost(host);
+    if (qaZoomVal) qaZoomVal.textContent = Math.round((ZOOM_LEVELS[zIdx] || 1) * 100) + '%';
+
+    if (qaAdblockVal) {
+      if (host && ov && ov.adblockOff) qaAdblockVal.textContent = 'OFF (site)';
+      else qaAdblockVal.textContent = state.adblockEnabled ? 'ON' : 'OFF';
+    }
+
+    var effectiveUaMode = (host && ov && ov.uaMode) ? ov.uaMode : UA_MODES[state.uaIndex];
+    uaLabel.textContent = UA_LABELS[effectiveUaMode] || 'Desktop';
+    if (qaUaVal) {
+      qaUaVal.textContent = (UA_LABELS[effectiveUaMode] || 'Desktop') + (host && ov && ov.uaMode ? ' (site)' : '');
+    }
+
+    var preset = VIDEO_PRESETS[state.videoPresetIndex] || VIDEO_PRESETS[0];
+    if (qaVideoVal) qaVideoVal.textContent = preset.label;
+    if (qaLiteVal) qaLiteVal.textContent = state.liteMode ? 'ON' : 'OFF';
+  }
+
+  function cycleZoom() {
+    var host = getActiveSiteHost();
+    var nextIdx = (getZoomIndexForHost(host) + 1) % ZOOM_LEVELS.length;
+    if (host) {
+      state.siteOverrides[host] = Object.assign({}, state.siteOverrides[host] || {}, { zoomIndex: nextIdx });
+      savePrefs();
+    } else {
+      state.zoomIndex = nextIdx;
+    }
+    var z = ZOOM_LEVELS[nextIdx];
+    applyZoomForCurrentTab();
+    showToast('Zoom' + (host ? ' (' + host + ')' : '') + ': ' + Math.round(z * 100) + '%');
+  }
+
+  function toggleAdblock(perSite) {
+    var host = perSite ? getActiveSiteHost() : '';
+    if (host) {
+      var cur = state.siteOverrides[host] || {};
+      var nextOff = !cur.adblockOff;
+      state.siteOverrides[host] = Object.assign({}, cur, { adblockOff: nextOff });
+      savePrefs();
+      updateQuickActionsUI();
+      sendProxyConfig({ siteOverride: { host: host, adblockOff: nextOff } }, function () {
+        showToast('AdBlock em ' + host + ': ' + (nextOff ? 'PAUSADO' : 'ATIVO'));
+        loadUrlInFrame(getActiveTab().url, true);
+      });
+      return;
+    }
     var nextState = !state.adblockEnabled;
+    state.adblockEnabled = nextState;
+    savePrefs();
     sendProxyConfig({ adblock: nextState }, function () {
-      if (qaAdblockVal) qaAdblockVal.textContent = nextState ? 'ON' : 'OFF';
+      updateQuickActionsUI();
       showToast('AdBlock ' + (nextState ? 'ATIVADO' : 'DESATIVADO'));
     });
   }
 
-  function cycleUserAgent() {
+  function cycleUserAgent(perSite) {
+    var host = perSite ? getActiveSiteHost() : '';
+    if (host) {
+      var cur = state.siteOverrides[host] || {};
+      var curMode = cur.uaMode || UA_MODES[state.uaIndex];
+      var nextIdx = (UA_MODES.indexOf(curMode) + 1) % UA_MODES.length;
+      var nextMode = UA_MODES[nextIdx];
+      state.siteOverrides[host] = Object.assign({}, cur, { uaMode: nextMode });
+      savePrefs();
+      updateQuickActionsUI();
+      sendProxyConfig({ siteOverride: { host: host, uaMode: nextMode } }, function () {
+        showToast('UA em ' + host + ': ' + UA_LABELS[nextMode] + ' (recarregando...)');
+        var tab = getActiveTab();
+        if (tab && tab.url) loadUrlInFrame(tab.url, true);
+      });
+      return;
+    }
     state.uaIndex = (state.uaIndex + 1) % UA_MODES.length;
     var mode = UA_MODES[state.uaIndex];
-    uaLabel.textContent = UA_LABELS[mode];
-    if (qaUaVal) qaUaVal.textContent = UA_LABELS[mode];
+    savePrefs();
+    updateQuickActionsUI();
     sendProxyConfig({ userAgentMode: mode }, function () {
       showToast('Modo User-Agent: ' + UA_LABELS[mode] + ' (recarregando...)');
       var tab = getActiveTab();
-      if (tab && tab.url) loadUrlInFrame(tab.url);
+      if (tab && tab.url) loadUrlInFrame(tab.url, true);
+    });
+  }
+
+  function cycleVideoPreset() {
+    state.videoPresetIndex = (state.videoPresetIndex + 1) % VIDEO_PRESETS.length;
+    var preset = VIDEO_PRESETS[state.videoPresetIndex];
+    savePrefs();
+    updateQuickActionsUI();
+    sendProxyConfig({
+      video: {
+        enabled: true,
+        maxHeight: preset.maxHeight,
+        maxFps: preset.maxFps,
+        h264Only: preset.h264Only
+      }
+    }, function () {
+      showToast('Limite de vídeo: ' + preset.label + ' (recarregando...)');
+      var tab = getActiveTab();
+      if (tab && tab.url) loadUrlInFrame(tab.url, true);
+    });
+  }
+
+  function toggleLiteMode() {
+    state.liteMode = !state.liteMode;
+    savePrefs();
+    updateQuickActionsUI();
+    sendProxyConfig({ liteMode: state.liteMode }, function () {
+      showToast('Modo Lite: ' + (state.liteMode ? 'ATIVADO (economiza RAM)' : 'DESATIVADO'));
+      var tab = getActiveTab();
+      if (tab && tab.url) loadUrlInFrame(tab.url, true);
     });
   }
 
   function openQuickActions(show) {
     if (show === undefined) show = quickActionsModal.classList.contains('hidden');
     if (show) {
-      qaZoomVal.textContent = Math.round(ZOOM_LEVELS[state.zoomIndex] * 100) + '%';
-      qaAdblockVal.textContent = state.adblockEnabled ? 'ON' : 'OFF';
-      qaUaVal.textContent = UA_LABELS[UA_MODES[state.uaIndex]];
+      updateQuickActionsUI();
       quickActionsModal.classList.remove('hidden');
       if (qaReload) qaReload.focus();
     } else {
@@ -472,9 +682,7 @@
   btnForward.addEventListener('click', goForward);
   btnReload.addEventListener('click', function () {
     var tab = getActiveTab();
-    if (tab && tab.url) {
-      browserFrame.src = proxyBase + '/proxy?url=' + encodeURIComponent(tab.url) + '&type=doc&_t=' + Date.now();
-    }
+    if (tab && tab.url) loadUrlInFrame(tab.url, true);
   });
   btnHome.addEventListener('click', function () {
     var tab = getActiveTab();
@@ -491,8 +699,8 @@
   });
 
   btnZoom.addEventListener('click', cycleZoom);
-  btnAdblock.addEventListener('click', toggleAdblock);
-  btnUa.addEventListener('click', cycleUserAgent);
+  btnAdblock.addEventListener('click', function () { toggleAdblock(false); });
+  btnUa.addEventListener('click', function () { cycleUserAgent(false); });
 
   btnNativeVideo.addEventListener('click', function () {
     var tab = getActiveTab();
@@ -523,14 +731,12 @@
     });
   });
 
-  // Eventos do Modal de Ações Rápidas (Estilo Wren)
+  // Eventos do Modal de Ações Rápidas (Estilo Wren + TV Tools)
   if (qaReload) {
     qaReload.addEventListener('click', function () {
       openQuickActions(false);
       var tab = getActiveTab();
-      if (tab && tab.url) {
-        browserFrame.src = proxyBase + '/proxy?url=' + encodeURIComponent(tab.url) + '&type=doc&_t=' + Date.now();
-      }
+      if (tab && tab.url) loadUrlInFrame(tab.url, true);
     });
   }
   if (qaZoom) {
@@ -540,12 +746,22 @@
   }
   if (qaAdblock) {
     qaAdblock.addEventListener('click', function () {
-      toggleAdblock();
+      toggleAdblock(true);
     });
   }
   if (qaUa) {
     qaUa.addEventListener('click', function () {
-      cycleUserAgent();
+      cycleUserAgent(true);
+    });
+  }
+  if (qaVideo) {
+    qaVideo.addEventListener('click', function () {
+      cycleVideoPreset();
+    });
+  }
+  if (qaLite) {
+    qaLite.addEventListener('click', function () {
+      toggleLiteMode();
     });
   }
   if (qaHome) {
@@ -560,6 +776,12 @@
       sendProxyConfig({ clearSession: true }, function () {
         showToast('Cookies e sessão limpos com sucesso');
       });
+    });
+  }
+  if (qaCloseTab) {
+    qaCloseTab.addEventListener('click', function () {
+      openQuickActions(false);
+      closeTab(state.activeTabId);
     });
   }
   if (qaClose) {
@@ -593,6 +815,8 @@
         tab.title = data.title;
         renderTabs();
       }
+      applyZoomForCurrentTab();
+      updateQuickActionsUI();
       checkProxyHealth();
     } else if (data.type === 'WEBOS_BROWSER_OPEN_TAB') {
       if (data.url) {
@@ -626,6 +850,21 @@
     onChannelUp: function () { cycleTabs(1); },
     onChannelDown: function () { cycleTabs(-1); },
     onLongPressOK: function () { openQuickActions(true); },
+    onMediaKey: function (action) {
+      if (window.NeoNativePlayer && window.NeoNativePlayer.isOpen()) {
+        var v = document.getElementById('native-video-el');
+        if (!v) return;
+        if (action === 'play') { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
+        else if (action === 'pause') v.pause();
+        else if (action === 'stop') { v.pause(); v.currentTime = 0; }
+        else if (action === 'rewind') v.currentTime = Math.max(0, (v.currentTime || 0) - 10);
+        else if (action === 'fastforward') v.currentTime = (v.currentTime || 0) + 10;
+        return;
+      }
+      if (browserFrame.contentWindow) {
+        browserFrame.contentWindow.postMessage({ type: 'WEBOS_CMD_MEDIA_KEY', action: action }, '*');
+      }
+    },
     onScrollPage: function (deltaY) {
       if (browserFrame.contentWindow) {
         browserFrame.contentWindow.postMessage({ type: 'WEBOS_CMD_SCROLL', deltaY: deltaY }, '*');
@@ -634,6 +873,8 @@
   });
 
   // Inicialização
+  loadPrefs();
+  updateQuickActionsUI();
   proxyEndpointDisplay.textContent = proxyBase;
   renderSpeedDial();
   createTab('');

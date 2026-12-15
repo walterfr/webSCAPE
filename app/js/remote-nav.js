@@ -15,6 +15,11 @@
   var KEY_BLUE = 406;
   var KEY_CH_UP = 427;
   var KEY_CH_DOWN = 428;
+  var KEY_PLAY = 415;
+  var KEY_PAUSE = 19;
+  var KEY_STOP = 413;
+  var KEY_REW = 412;
+  var KEY_FF = 417;
 
   function getFocusableElements() {
     var list = document.querySelectorAll('.focusable');
@@ -122,6 +127,19 @@
       if (e) e.preventDefault();
       if (handlers.onChannelDown) handlers.onChannelDown();
       else if (handlers.onScrollPage) handlers.onScrollPage(520);
+      return;
+    }
+
+    // 4. Teclas de Mídia do Controle LG (Play/Pause/Stop/Rewind/FastForward)
+    var mediaAction = null;
+    if (code === KEY_PLAY) mediaAction = 'play';
+    else if (code === KEY_PAUSE) mediaAction = 'pause';
+    else if (code === KEY_STOP) mediaAction = 'stop';
+    else if (code === KEY_REW) mediaAction = 'rewind';
+    else if (code === KEY_FF) mediaAction = 'fastforward';
+    if (mediaAction && handlers.onMediaKey) {
+      if (e) e.preventDefault();
+      handlers.onMediaKey(mediaAction);
       return;
     }
   }

@@ -19,9 +19,10 @@ var htmlRewriter = require('../service/src/html-rewriter');
 var adblock = require('../service/src/adblock');
 var proxyModule = require('../service/src/proxy');
 var originMap = require('../service/src/origin-map');
+var mediaFilter = require('../service/src/media-filter');
 
 async function runTests() {
-  console.log('--- [1/7] Testando Polyfills Chromium 68 ---');
+  console.log('--- [1/11] Testando Polyfills Chromium 68 ---');
   var polyfillCode = fs.readFileSync(
     path.join(__dirname, '../service/src/client-injected/polyfills-chrome68.js'),
     'utf8'
@@ -70,7 +71,7 @@ async function runTests() {
   assert.strictEqual(parsedPoly.hasResizeObserver, true);
   console.log('   OK: Polyfills Chrome 68 validados.');
 
-  console.log('--- [2/7] Testando Transpilador JS (ES2024 -> Chrome 68) ---');
+  console.log('--- [2/11] Testando Transpilador JS (ES2024 -> Chrome 68) ---');
   var modernJS = [
     'class Counter {',
     '  base = 1_000;',
@@ -97,7 +98,7 @@ async function runTests() {
   assert.strictEqual(execCtx.globalResult, 1052, 'Resultado da execução do código transpilado deve ser 1052');
   console.log('   OK: Sintaxe ES2024 transpilada e executada com sucesso (resultado = ' + execCtx.globalResult + ').');
 
-  console.log('--- [3/7] Testando Transformador CSS (inset / clamp / :where) ---');
+  console.log('--- [3/11] Testando Transformador CSS (inset / clamp / :where) ---');
   var modernCSS = '.modal { position: fixed; inset: 10px 20px; font-size: clamp(14px, 18px, 24px); background: url("/bg.png"); } :where(.btn) { color: red; }';
   var fixedCSS = transpiler.transpileCSS(modernCSS, 'https://site.com/css/main.css', 'http://127.0.0.1:8899');
   assert(fixedCSS.indexOf('top:10px;right:20px;bottom:10px;left:20px') !== -1, 'inset deve virar top/right/bottom/left');
@@ -106,7 +107,7 @@ async function runTests() {
   assert(fixedCSS.indexOf(originMap.getProxyBaseForUrl('https://site.com/bg.png', 'http://127.0.0.1:8899') + '/proxy?url=') !== -1, 'url() relativo deve apontar para o proxy');
   console.log('   OK: CSS moderno convertido para Chrome 68.');
 
-  console.log('--- [4/7] Testando HTML Rewriter & AdBlock ---');
+  console.log('--- [4/11] Testando HTML Rewriter & AdBlock ---');
   var sampleHTML = [
     '<!DOCTYPE html><html><head>',
     '<meta http-equiv="Content-Security-Policy" content="default-src \'self\'">',
@@ -127,7 +128,7 @@ async function runTests() {
   assert(rewritten.indexOf('loading="lazy"') === -1 && rewritten.indexOf('loading="eager"') !== -1, 'loading=lazy deve virar eager');
   console.log('   OK: HTML Rewriter e AdBlock funcionando.');
 
-  console.log('--- [5/7] Testando envio de formulários pelo proxy ---');
+  console.log('--- [5/11] Testando envio de formulários pelo proxy ---');
   var submitListener;
   var proxiedLocation = {
     href: 'http://127.0.0.1:8899/proxy?url=' +
@@ -181,7 +182,7 @@ async function runTests() {
   assert.strictEqual(searchTarget.searchParams.get('sp'), 'EgIQAQ==');
   console.log('   OK: Campos da busca foram acrescentados à URL original do YouTube dentro do proxy.');
 
-  console.log('--- [6/7] Testando Servidor Proxy Reverso E2E ---');
+  console.log('--- [6/11] Testando Servidor Proxy Reverso E2E ---');
   await new Promise(function (resolve, reject) {
     // Servidor mock simulando um site moderno com X-Frame-Options: DENY
     var upstream = http.createServer(function (req, res) {
@@ -226,7 +227,7 @@ async function runTests() {
             var headersUrl = 'http://127.0.0.1:18899/proxy?url=' +
               encodeURIComponent(apiTarget) + '&type=xhr';
 
-            console.log('--- [7/7] Testando cabeçalhos de origem no Proxy ---');
+            console.log('--- [7/11] Testando cabeçalhos de origem no Proxy ---');
             http.get(headersUrl, {
               headers: {
                 Host: apiHost,
@@ -247,7 +248,7 @@ async function runTests() {
                   upstream.close();
                   console.log('   OK: Proxy removeu bloqueios, transpilou HTML e preservou Origin/Referer reais.');
 
-                  console.log('--- [8/8] Testando Certificados CA Mozilla e mediaExtension no appinfo.json ---');
+                  console.log('--- [8/11] Testando Certificados CA Mozilla e mediaExtension no appinfo.json ---');
                   var caFile = path.join(__dirname, '../service/certs/cacert.pem');
                   assert(fs.existsSync(caFile), 'Arquivo cacert.pem deve existir');
                   assert(fs.statSync(caFile).size > 100000, 'cacert.pem deve ter o bundle completo Mozilla (>100KB)');
@@ -272,6 +273,237 @@ async function runTests() {
             });
           });
         }).on('error', reject);
+      });
+    });
+  });
+
+  console.log('--- [9/11] Testando Media Filter (HLS .m3u8 & DASH .mpd) ---');
+  var sampleHls = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,FRAME-RATE=60,CODECS="avc1.640033,mp4a.40.2"',
+    '4k.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,FRAME-RATE=30,CODECS="av01.0.08M.08,mp4a.40.2"',
+    '1080p_av1.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,FRAME-RATE=30,CODECS="avc1.640028,mp4a.40.2"',
+    '1080p_h264.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,FRAME-RATE=30,CODECS="vp09.00.41.08"',
+    '720p_vp9.m3u8'
+  ].join('\n');
+
+  var filteredHls = mediaFilter.filterManifest(sampleHls, { enabled: true, maxHeight: 1080, maxFps: 60, h264Only: false });
+  assert.strictEqual(filteredHls.indexOf('4k.m3u8'), -1, 'HLS 4K deve ser filtrado com limite 1080p');
+  assert.strictEqual(filteredHls.indexOf('1080p_av1.m3u8'), -1, 'HLS AV1 deve ser filtrado sempre no webOS 5');
+  assert(filteredHls.indexOf('1080p_h264.m3u8') !== -1, 'HLS 1080p H.264 deve ser mantido');
+  assert(filteredHls.indexOf('720p_vp9.m3u8') !== -1, 'HLS 720p VP9 deve ser mantido quando h264Only=false');
+
+  var filteredH264Only = mediaFilter.filterManifest(sampleHls, { enabled: true, maxHeight: 1080, maxFps: 60, h264Only: true });
+  assert.strictEqual(filteredH264Only.indexOf('720p_vp9.m3u8'), -1, 'VP9 deve ser filtrado quando h264Only=true');
+  assert(filteredH264Only.indexOf('1080p_h264.m3u8') !== -1, 'H.264 1080p deve ficar quando h264Only=true');
+
+  var allOverHls = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160,CODECS="avc1.640033"',
+    '4k.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="avc1.640028"',
+    '1080p.m3u8'
+  ].join('\n');
+  var fallbackHls = mediaFilter.filterManifest(allOverHls, { enabled: true, maxHeight: 720, maxFps: 60, h264Only: true });
+  assert(fallbackHls.indexOf('1080p.m3u8') !== -1, 'Menor stream deve ser mantido se todos excederem limite');
+
+  var sampleDash = [
+    '<MPD>',
+    '<Period>',
+    '<AdaptationSet contentType="video">',
+    '<Representation id="v4k" mimeType="video/mp4" codecs="avc1.640033" width="3840" height="2160" frameRate="60/1"></Representation>',
+    '<Representation id="vav1" mimeType="video/mp4" codecs="av01.0.08M.08" width="1280" height="720" frameRate="30"></Representation>',
+    '<Representation id="v720" mimeType="video/mp4" codecs="avc1.4d401f" width="1280" height="720" frameRate="30"></Representation>',
+    '</AdaptationSet>',
+    '<AdaptationSet contentType="audio">',
+    '<Representation id="a1" mimeType="audio/mp4" codecs="mp4a.40.2"></Representation>',
+    '</AdaptationSet>',
+    '</Period>',
+    '</MPD>'
+  ].join('');
+  var filteredDash = mediaFilter.filterManifest(sampleDash, { enabled: true, maxHeight: 1080, maxFps: 60, h264Only: false });
+  assert.strictEqual(filteredDash.indexOf('id="v4k"'), -1, 'DASH 4K deve ser removido');
+  assert.strictEqual(filteredDash.indexOf('id="vav1"'), -1, 'DASH AV1 deve ser removido');
+  assert(filteredDash.indexOf('id="v720"') !== -1, 'DASH 720p H.264 deve ser mantido');
+  assert(filteredDash.indexOf('id="a1"') !== -1, 'AdaptationSet de áudio deve ser preservado intacto');
+  console.log('   OK: Filtro HLS e DASH validado.');
+
+  console.log('--- [10/11] Testando AdBlock Cosmético e Whitelist por Site ---');
+  assert.strictEqual(adblock.shouldBlock('https://static.mgid.com/widget.js', 'news.com'), true, 'Domínio mgid.com deve ser bloqueado');
+  assert(adblock.getCosmeticCSS('news.com').indexOf('display:none!important') !== -1, 'CSS cosmético deve estar ativo por padrão');
+  adblock.setSiteAllowed('www.news.com', true);
+  assert.strictEqual(adblock.shouldBlock('https://static.mgid.com/widget.js', 'news.com'), false, 'Whitelist do site deve liberar scripts no domínio');
+  assert.strictEqual(adblock.getCosmeticCSS('news.com'), '', 'Whitelist do site deve desativar CSS cosmético no domínio');
+  assert.strictEqual(adblock.shouldBlock('https://doubleclick.net/ad.js', 'www.youtube.com'), false, 'YouTube deve ser isento de bloqueio');
+  adblock.setSiteAllowed('news.com', false);
+  console.log('   OK: AdBlock expandido, cosmético e whitelist por site validados.');
+
+  console.log('--- [11/11] Testando TV Tools Proxy E2E (Lite Mode, HLS filter, Cloudflare fallback) ---');
+  await new Promise(function (resolve, reject) {
+    var cfAttempts = [];
+    var upstream = http.createServer(function (req, res) {
+      if (req.url === '/master.m3u8') {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        return res.end([
+          '#EXTM3U',
+          '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,FRAME-RATE=60,CODECS="avc1.640028"',
+          '1080.m3u8',
+          '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,FRAME-RATE=30,CODECS="avc1.4d401f"',
+          '720.m3u8'
+        ].join('\n'));
+      }
+      if (req.url === '/lite') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<html><head></head><body><p>Lite</p></body></html>');
+      }
+      if (req.url === '/cf-recover') {
+        var ua = req.headers['user-agent'] || '';
+        cfAttempts.push(ua);
+        if (ua.indexOf('Web0S') !== -1) {
+          res.writeHead(403, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'cf-mitigated': 'challenge'
+          });
+          return res.end('<html><head></head><body>/cdn-cgi/challenge-platform/</body></html>');
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<html><head></head><body>Recovered Desktop</body></html>');
+      }
+      if (req.url === '/cf-always') {
+        res.writeHead(403, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'server-timing': 'chlray;desc="test"'
+        });
+        return res.end('<html><head></head><body>Just a moment...</body></html>');
+      }
+      res.writeHead(404);
+      res.end('nope');
+    });
+
+    function httpRequest(opts, bodyStr, cb) {
+      var r = http.request(opts, function (res) {
+        var chunks = [];
+        res.on('data', function (c) { chunks.push(c); });
+        res.on('end', function () {
+          cb(null, res, Buffer.concat(chunks).toString('utf8'));
+        });
+      });
+      r.on('error', cb);
+      if (bodyStr) r.write(bodyStr);
+      r.end();
+    }
+
+    upstream.listen(0, '127.0.0.1', function () {
+      var upPort = upstream.address().port;
+      var proxyInst = proxyModule.createProxyServer(18900, '127.0.0.1', { allowLocalTargets: true });
+      proxyInst.start(function (err) {
+        if (err) return reject(err);
+        var cleanup = function (fnErr) {
+          proxyInst.server.close();
+          upstream.close();
+          if (fnErr) reject(fnErr);
+          else resolve();
+        };
+
+        var cfgPayload = JSON.stringify({
+          liteMode: true,
+          userAgentMode: 'tv',
+          adblock: true,
+          video: { enabled: true, maxHeight: 720, maxFps: 30, h264Only: false }
+        });
+
+        httpRequest({
+          hostname: '127.0.0.1',
+          port: 18900,
+          path: '/config',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-WebOS-Control-Token': proxyInst.controlToken,
+            'Content-Length': Buffer.byteLength(cfgPayload)
+          }
+        }, cfgPayload, function (e1, r1, b1) {
+          try {
+            if (e1) return cleanup(e1);
+            assert.strictEqual(r1.statusCode, 200);
+            var cfgRes = JSON.parse(b1);
+            assert.strictEqual(cfgRes.liteMode, true);
+            assert.strictEqual(cfgRes.video.maxHeight, 720);
+
+            var m3u8Target = 'http://127.0.0.1:' + upPort + '/master.m3u8';
+            var m3u8Host = new URL(originMap.getProxyBaseForUrl(m3u8Target, 'http://127.0.0.1:18900')).host;
+            httpRequest({
+              hostname: '127.0.0.1',
+              port: 18900,
+              path: '/proxy?url=' + encodeURIComponent(m3u8Target) + '&type=raw',
+              method: 'GET',
+              headers: { Host: m3u8Host }
+            }, null, function (e2, r2, b2) {
+              try {
+                if (e2) return cleanup(e2);
+                assert.strictEqual(r2.statusCode, 200);
+                assert.strictEqual(b2.indexOf('1080.m3u8'), -1, 'Proxy deve filtrar 1080p do HLS quando maxHeight=720');
+                assert(b2.indexOf('720.m3u8') !== -1, 'Proxy deve preservar stream 720p no HLS');
+
+                var liteTarget = 'http://127.0.0.1:' + upPort + '/lite';
+                var docHost = new URL(originMap.getProxyBaseForUrl(liteTarget, 'http://127.0.0.1:18900')).host;
+                httpRequest({
+                  hostname: '127.0.0.1',
+                  port: 18900,
+                  path: '/proxy?url=' + encodeURIComponent(liteTarget) + '&type=doc',
+                  method: 'GET',
+                  headers: { Host: docHost }
+                }, null, function (e3, r3, b3) {
+                  try {
+                    if (e3) return cleanup(e3);
+                    assert(b3.indexOf('__WEBOS_PAGE_CONFIG__') !== -1, 'HTML deve conter __WEBOS_PAGE_CONFIG__');
+                    assert(b3.indexOf('id="webscape-lite"') !== -1, 'Lite Mode deve injetar style #webscape-lite');
+                    assert(b3.indexOf('id="webscape-cosmetic"') !== -1, 'AdBlock deve injetar style #webscape-cosmetic');
+
+                    var cfTarget = 'http://127.0.0.1:' + upPort + '/cf-recover';
+                    httpRequest({
+                      hostname: '127.0.0.1',
+                      port: 18900,
+                      path: '/proxy?url=' + encodeURIComponent(cfTarget) + '&type=doc',
+                      method: 'GET',
+                      headers: { Host: docHost }
+                    }, null, function (e4, r4, b4) {
+                      try {
+                        if (e4) return cleanup(e4);
+                        assert.strictEqual(r4.statusCode, 200, 'Cloudflare challenge deve fazer retry automático em Desktop UA');
+                        assert.strictEqual(cfAttempts.length, 2, 'Deve tentar TV UA e depois Desktop UA');
+                        assert(cfAttempts[0].indexOf('Web0S') !== -1, 'Primeira tentativa deve usar TV UA');
+                        assert(cfAttempts[1].indexOf('Windows NT') !== -1, 'Segunda tentativa deve usar Desktop UA');
+                        assert(b4.indexOf('Recovered Desktop') !== -1);
+
+                        var cfAlwaysTarget = 'http://127.0.0.1:' + upPort + '/cf-always';
+                        httpRequest({
+                          hostname: '127.0.0.1',
+                          port: 18900,
+                          path: '/proxy?url=' + encodeURIComponent(cfAlwaysTarget) + '&type=doc',
+                          method: 'GET',
+                          headers: { Host: docHost }
+                        }, null, function (e5, r5, b5) {
+                          try {
+                            if (e5) return cleanup(e5);
+                            assert.strictEqual(r5.statusCode, 403);
+                            assert.strictEqual(b5.indexOf('id="webscape-lite"'), -1, 'Página de challenge não deve receber CSS de Lite mode');
+                            assert.strictEqual(b5.indexOf('id="webscape-cosmetic"'), -1, 'Página de challenge não deve receber CSS cosmético');
+                            console.log('   OK: Lite Mode, filtro HLS no proxy e Cloudflare fallback E2E validados.');
+                            cleanup();
+                          } catch (err5) { cleanup(err5); }
+                        });
+                      } catch (err4) { cleanup(err4); }
+                    });
+                  } catch (err3) { cleanup(err3); }
+                });
+              } catch (err2) { cleanup(err2); }
+            });
+          } catch (err1) { cleanup(err1); }
+        });
       });
     });
   });

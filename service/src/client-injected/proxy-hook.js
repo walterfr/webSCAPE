@@ -9,6 +9,110 @@
 
   var PROXY_BASE = window.__WEBOS_PROXY_BASE__ || 'http://127.0.0.1:8899';
   var TARGET_URL = window.__WEBOS_PROXY_TARGET__ || window.location.href;
+  var PAGE_CFG = (typeof window !== 'undefined' && window.__WEBOS_PAGE_CONFIG__) || {};
+  var VIDEO_CFG = PAGE_CFG.video || { enabled: true, maxHeight: 1080, maxFps: 60, h264Only: false };
+
+  function isCloudflarePage() {
+    if (PAGE_CFG.isChallenge) return true;
+    try {
+      var loc = typeof window !== 'undefined' ? window.location : null;
+      if (!loc) return false;
+      if (/(^|\.)challenges\.cloudflare\.com$/.test(loc.hostname || '')) return true;
+      if (String(loc.pathname || '').indexOf('/cdn-cgi/challenge-platform/') === 0) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  // Consistency JS User-Agent (TV Tools): omite navigator.userAgentData e alinha navigator.userAgent com o cabeçalho HTTP
+  if (!isCloudflarePage() && PAGE_CFG.ua && typeof Navigator !== 'undefined' && Navigator.prototype) {
+    try {
+      var dUA = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent');
+      var dAV = Object.getOwnPropertyDescriptor(Navigator.prototype, 'appVersion');
+      var dUD = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgentData');
+      if (dUA && dUA.get) {
+        Object.defineProperty(Navigator.prototype, 'userAgent', {
+          configurable: true,
+          enumerable: dUA.enumerable,
+          get: function () { return PAGE_CFG.ua; }
+        });
+      }
+      if (dAV && dAV.get) {
+        Object.defineProperty(Navigator.prototype, 'appVersion', {
+          configurable: true,
+          enumerable: dAV.enumerable,
+          get: function () { return PAGE_CFG.ua.replace(/^Mozilla\//, ''); }
+        });
+      }
+      if (dUD && dUD.get) {
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {
+          configurable: true,
+          enumerable: dUD.enumerable,
+          get: function () { return undefined; }
+        });
+      }
+    } catch (_) {}
+  }
+
+  // Controle de resolução, FPS e codecs de vídeo (TV Tools - WebOS-Chromium)
+  if (!isCloudflarePage() && VIDEO_CFG.enabled !== false && typeof window !== 'undefined') {
+    var AV1_CODEC_RE = /av01|\bav1\b/i;
+    var NON_H264_RE = /av01|\bav1\b|vp0?9|vp8|hev1|hvc1|dvh1|dvhe/i;
+
+    var overVideoSize = function (w, h) {
+      if ((!w && !h) || !VIDEO_CFG.maxHeight) return false;
+      var lim = VIDEO_CFG.maxHeight;
+      var shortSide = Math.min(w || h, h || w);
+      var longSide = Math.max(w || 0, h || 0);
+      return shortSide > lim * 1.05 || longSide > (lim * 16 / 9) * 1.05;
+    };
+    var overVideoFps = function (f) {
+      return !!f && !!VIDEO_CFG.maxFps && f > VIDEO_CFG.maxFps + 0.5;
+    };
+    var badVideoCodec = function (c) {
+      if (!c) return false;
+      if (AV1_CODEC_RE.test(c)) return true;
+      return !!VIDEO_CFG.h264Only && NON_H264_RE.test(c);
+    };
+    var isTypeOverLimit = function (t) {
+      if (typeof t !== 'string') return false;
+      var w = /width=(\d+)/.exec(t);
+      var h = /height=(\d+)/.exec(t);
+      var f = /framerate=([\d.]+)/.exec(t);
+      return badVideoCodec(t) || overVideoSize(w ? +w[1] : 0, h ? +h[1] : 0) || overVideoFps(f ? +f[1] : 0);
+    };
+
+    var wrapMediaCheck = function (obj, name, rejectedVal) {
+      var orig = obj && obj[name];
+      if (typeof orig !== 'function') return;
+      obj[name] = function (t) {
+        return isTypeOverLimit(t) ? rejectedVal : orig.apply(this, arguments);
+      };
+    };
+
+    wrapMediaCheck(window.MediaSource, 'isTypeSupported', false);
+    wrapMediaCheck(window.ManagedMediaSource, 'isTypeSupported', false);
+    if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) {
+      wrapMediaCheck(HTMLMediaElement.prototype, 'canPlayType', '');
+    }
+
+    var mc = typeof navigator !== 'undefined' ? navigator.mediaCapabilities : null;
+    if (mc && typeof mc.decodingInfo === 'function') {
+      var origDecodingInfo = mc.decodingInfo.bind(mc);
+      mc.decodingInfo = function (c) {
+        var v = c && c.video;
+        if (v && (badVideoCodec(v.contentType) || overVideoSize(v.width, v.height) || overVideoFps(v.framerate))) {
+          return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: c });
+        }
+        var p = origDecodingInfo(c);
+        if (v && p && typeof p.then === 'function') {
+          p = p.then(function (r) {
+            return r && r.supported ? Object.assign({}, r, { smooth: true, powerEfficient: true }) : r;
+          });
+        }
+        return p;
+      };
+    }
+  }
 
   function getProxyBaseForUrl(targetUrl) {
     var origin = new URL(targetUrl).origin;
@@ -348,7 +452,62 @@
   window.addEventListener('DOMContentLoaded', notifyPageReady);
   window.addEventListener('load', notifyPageReady);
 
-  // 8. Comandos vindos da UI da TV (Zoom, Scroll por D-Pad, Extrair Vídeo)
+  // 8. Comandos vindos da UI da TV (Zoom, Scroll por D-Pad, Teclas de Mídia)
+  function collectMediaElements(doc, out) {
+    try {
+      if (!doc || typeof doc.querySelectorAll !== 'function') return out;
+      var list = doc.querySelectorAll('video, audio');
+      for (var i = 0; i < list.length; i++) out.push(list[i]);
+      var frames = doc.querySelectorAll('iframe');
+      for (var j = 0; j < frames.length; j++) {
+        try {
+          if (frames[j].contentDocument) collectMediaElements(frames[j].contentDocument, out);
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function findMainMedia() {
+    if (typeof document === 'undefined') return null;
+    var all = collectMediaElements(document, []);
+    for (var i = 0; i < all.length; i++) {
+      if (!all[i].paused && !all[i].ended) return all[i];
+    }
+    var best = null;
+    var bestArea = 0;
+    for (var j = 0; j < all.length; j++) {
+      var r = all[j].getBoundingClientRect ? all[j].getBoundingClientRect() : { width: 0, height: 0 };
+      var area = (r.width || 0) * (r.height || 0);
+      if (area > bestArea) {
+        bestArea = area;
+        best = all[j];
+      }
+    }
+    return best;
+  }
+
+  function handleMediaCommand(action) {
+    var m = findMainMedia();
+    if (!m) return;
+    try {
+      if (action === 'toggle') action = m.paused ? 'play' : 'pause';
+      if (action === 'play') {
+        var p = m.play();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      } else if (action === 'pause') {
+        m.pause();
+      } else if (action === 'stop') {
+        m.pause();
+        m.currentTime = 0;
+      } else if (action === 'rewind') {
+        m.currentTime = Math.max(0, (m.currentTime || 0) - 10);
+      } else if (action === 'fastforward') {
+        m.currentTime = (m.currentTime || 0) + 10;
+      }
+    } catch (_) {}
+  }
+
   var currentZoom = 1;
   window.addEventListener('message', function (event) {
     var data = event.data;
@@ -360,8 +519,114 @@
       if (document.documentElement) {
         document.documentElement.style.zoom = String(currentZoom);
       }
+    } else if (data.type === 'WEBOS_CMD_MEDIA_KEY') {
+      handleMediaCommand(data.action);
     }
   });
+
+  // Teclas de mídia nativas do controle LG (Play/Pause/Stop/Rew/FF) — respeita sites que tratam preventDefault (YouTube TV)
+  var MEDIA_KEY_MAP = {
+    MediaPlay: 'play',
+    MediaPause: 'pause',
+    Pause: 'pause',
+    MediaPlayPause: 'toggle',
+    MediaStop: 'stop'
+  };
+  var MEDIA_CODE_MAP = {
+    415: 'play',
+    19: 'pause',
+    413: 'stop',
+    412: 'rewind',
+    417: 'fastforward'
+  };
+
+  if (typeof window !== 'undefined' && (!window.top || window === window.top || window.parent !== window)) {
+    window.addEventListener('keydown', function (e) {
+      var act = MEDIA_KEY_MAP[e.key] || MEDIA_CODE_MAP[e.keyCode || e.which];
+      if (!act) return;
+      setTimeout(function () {
+        if (e.defaultPrevented) return;
+        handleMediaCommand(act);
+      }, 0);
+    }, false);
+  }
+
+  // 10. Economia de RAM/CPU (Robin & Lite mode): pausa vídeos fora da tela e limita previews mudos a 2 simultâneos
+  if (!isCloudflarePage() && typeof IntersectionObserver === 'function' && typeof document !== 'undefined') {
+    var activeMutedPreviews = [];
+    var observedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+    var onMutedPlay = function (ev) {
+      var vid = ev.target;
+      if (!vid || !vid.muted) return;
+      var idx = activeMutedPreviews.indexOf(vid);
+      if (idx !== -1) activeMutedPreviews.splice(idx, 1);
+      activeMutedPreviews.push(vid);
+      while (activeMutedPreviews.length > 2) {
+        var oldest = activeMutedPreviews.shift();
+        try {
+          if (oldest && !oldest.paused) oldest.pause();
+        } catch (_) {}
+      }
+    };
+
+    var videoObserver = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        var v = entry.target;
+        if (!entry.isIntersecting && !v.paused && (v.muted || PAGE_CFG.liteMode)) {
+          try { v.pause(); } catch (_) {}
+        }
+      }
+    }, { threshold: 0.05 });
+
+    var attachVideo = function (v) {
+      if (!v || v.tagName !== 'VIDEO') return;
+      if (observedVideos) {
+        if (observedVideos.has(v)) return;
+        observedVideos.add(v);
+      }
+      if (PAGE_CFG.liteMode && v.muted) {
+        v.autoplay = false;
+      }
+      v.addEventListener('play', onMutedPlay);
+      videoObserver.observe(v);
+    };
+
+    var scanVideos = function () {
+      try {
+        if (typeof document.querySelectorAll !== 'function') return;
+        var vids = document.querySelectorAll('video');
+        for (var i = 0; i < vids.length; i++) attachVideo(vids[i]);
+      } catch (_) {}
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', scanVideos);
+    } else {
+      scanVideos();
+    }
+
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+      var mo = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+          var added = mutations[i].addedNodes;
+          if (!added) continue;
+          for (var j = 0; j < added.length; j++) {
+            var node = added[j];
+            if (!node || node.nodeType !== 1) continue;
+            if (node.tagName === 'VIDEO') {
+              attachVideo(node);
+            } else if (typeof node.querySelectorAll === 'function') {
+              var nested = node.querySelectorAll('video');
+              for (var k = 0; k < nested.length; k++) attachVideo(nested[k]);
+            }
+          }
+        }
+      });
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+    }
+  }
 
   // 9. Encaminhamento de Teclas do Controle Remoto LG para a Janela Pai
   var okPressTimer = null;
